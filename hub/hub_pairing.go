@@ -107,7 +107,9 @@ type pairingCandidateLaunch struct {
 // SelectPairingCandidate consumes and freezes one exact mDNS observation after
 // the operator validates its claimed SKI. It grants neither trust nor an
 // outbound attempt; the returned process-local reservation is the only later
-// connect authority.
+// connect authority. If an outbound connection closes before the handshake
+// completes while the peer remains untrusted, the same observation can be
+// selected again while it remains visible.
 func (h *Hub) SelectPairingCandidate(candidateRef, expectedSKI string) (api.PairingCandidateReservation, error) {
 	reservation, _, err := h.admitPairingCandidate(candidateRef, expectedSKI, false)
 	return reservation, err
@@ -471,6 +473,20 @@ func (h *Hub) retirePairingCandidate(
 	if retirement != nil {
 		h.finishPairingCandidateRetirements([]pairingCandidateRetirement{*retirement})
 	}
+}
+
+// retireClosedPairingCandidateLocked requires muxReg and muxAttemptGate.
+func (h *Hub) retireClosedPairingCandidateLocked(
+	ski string,
+	authority *outboundAttemptAuthority,
+	allowReselection bool,
+) *pairingCandidateRetirement {
+	active := h.activePairingCandidates[ski]
+	retirement := h.retireActivePairingCandidateLocked(ski, active, authority)
+	if retirement != nil && allowReselection {
+		delete(h.consumedPairingCandidates, active.candidateRef)
+	}
+	return retirement
 }
 
 // retireActivePairingCandidateLocked requires muxReg and muxAttemptGate. Trust
