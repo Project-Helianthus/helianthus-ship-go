@@ -104,12 +104,12 @@ type pairingCandidateLaunch struct {
 	candidate *activePairingCandidate
 }
 
-// SelectPairingCandidate consumes and freezes one exact mDNS observation after
-// the operator validates its claimed SKI. It grants neither trust nor an
-// outbound attempt; the returned process-local reservation is the only later
-// connect authority. If an outbound connection closes before the handshake
-// completes while the peer remains untrusted, the same observation can be
-// selected again while it remains visible.
+// SelectPairingCandidate freezes one exact mDNS observation after the operator
+// validates its claimed SKI. Selecting the same reference again replaces a
+// reservation that has yet to issue a connect. The returned process-local
+// reservation is the only later connect authority. If an outbound connection
+// closes before the handshake completes while the peer remains untrusted, the
+// same observation can be selected again while it remains visible.
 func (h *Hub) SelectPairingCandidate(candidateRef, expectedSKI string) (api.PairingCandidateReservation, error) {
 	reservation, _, err := h.admitPairingCandidate(candidateRef, expectedSKI, false)
 	return reservation, err
@@ -171,7 +171,8 @@ func (h *Hub) admitPairingCandidate(
 		h.unlockPairingCandidateAdmission()
 		return api.PairingCandidateReservation{}, nil, api.ErrRemoteAlreadyTrusted
 	}
-	if h.activePairingCandidates[validatedSKI] != nil {
+	previous := h.activePairingCandidates[validatedSKI]
+	if previous != nil && (previous.candidateRef != candidateRef || previous.connectIssued) {
 		h.unlockPairingCandidateAdmission()
 		return api.PairingCandidateReservation{}, nil, api.ErrPairingCandidateActive
 	}
@@ -184,7 +185,13 @@ func (h *Hub) admitPairingCandidate(
 		h.unlockPairingCandidateAdmission()
 		return api.PairingCandidateReservation{}, nil, api.ErrOutgoingAttemptGateRequired
 	}
-	h.consumedPairingCandidates[candidateRef] = struct{}{}
+	var retirement *pairingCandidateRetirement
+	if previous != nil {
+		retirement = h.retireActivePairingCandidateLocked(validatedSKI, previous, previous.authority)
+	}
+	if connect {
+		h.consumedPairingCandidates[candidateRef] = struct{}{}
+	}
 	candidateAuthority := h.rotateOutboundAuthorityLocked(validatedSKI)
 	activeCandidate := &activePairingCandidate{
 		service:       service,
@@ -203,8 +210,13 @@ func (h *Hub) admitPairingCandidate(
 	h.muxAttemptGate.Unlock()
 	h.unlockPairingCandidateAdmission()
 
+	if retirement != nil {
+		h.finishPairingCandidateRetirements([]pairingCandidateRetirement{*retirement})
+	}
 	if !connect {
-		h.publishPairingDetail(validatedSKI, service.ConnectionStateDetail())
+		if retirement == nil {
+			h.publishPairingDetail(validatedSKI, service.ConnectionStateDetail())
+		}
 		return reservation, nil, nil
 	}
 	return reservation, &pairingCandidateLaunch{
@@ -278,6 +290,7 @@ func (h *Hub) connectPairingCandidate(
 		return api.ErrOutgoingAttemptGateRequired
 	}
 	activeCandidate.connectIssued = true
+	h.consumedPairingCandidates[activeCandidate.candidateRef] = struct{}{}
 	if provider != nil {
 		h.transientPINProviders[ski] = transientPINProviderRegistration{
 			authority: activeCandidate.authority,
