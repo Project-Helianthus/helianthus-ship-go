@@ -61,7 +61,7 @@ func (h *Hub) HandleConnectionClosedWithAttempt(
 	metadata api.OutgoingAttemptMetadata,
 ) {
 	remoteSKI := connection.RemoteSKI()
-	retirement, superseded := h.claimClosedOutboundAttempt(remoteSKI, connection, metadata)
+	retirement, superseded := h.claimClosedOutboundAttemptWithReselection(remoteSKI, connection, metadata, !handshakeCompleted)
 	if superseded {
 		return
 	}
@@ -93,6 +93,15 @@ func (h *Hub) claimClosedOutboundAttempt(
 	connection api.ShipConnectionInterface,
 	metadata api.OutgoingAttemptMetadata,
 ) (*pairingCandidateRetirement, bool) {
+	return h.claimClosedOutboundAttemptWithReselection(remoteSKI, connection, metadata, false)
+}
+
+func (h *Hub) claimClosedOutboundAttemptWithReselection(
+	remoteSKI string,
+	connection api.ShipConnectionInterface,
+	metadata api.OutgoingAttemptMetadata,
+	allowReselection bool,
+) (*pairingCandidateRetirement, bool) {
 	h.muxReg.Lock()
 	h.muxAttemptGate.Lock()
 	_, superseded := h.claimClosedConnection(connection)
@@ -104,7 +113,7 @@ func (h *Hub) claimClosedOutboundAttempt(
 	var pinProvider api.TransientPINProvider
 	if !superseded && releasedAuthority != nil {
 		pinProvider = h.takeTransientPINProviderForAuthorityLocked(remoteSKI, releasedAuthority)
-		retirement = h.retireActivePairingCandidateLocked(remoteSKI, nil, releasedAuthority)
+		retirement = h.retireClosedPairingCandidateLocked(remoteSKI, releasedAuthority, allowReselection)
 	}
 	h.muxAttemptGate.Unlock()
 	h.muxReg.Unlock()

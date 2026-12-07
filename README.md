@@ -50,6 +50,11 @@ Includes:
 
 ## Implementation notes
 
+- A selected mDNS observation can be selected again after its outbound
+  connection closes before handshake completion and while the peer is still
+  untrusted. A new selection issues a fresh reservation, and connecting
+  requires a new explicit action. See [issue #48](../../issues/48).
+
 - The fork serializes SHIP handshake startup, incoming handshake frames, timeouts,
   and pending trust decisions. The WebSocket read pump waits for the initial
   state transition or connection shutdown. See [issue #47](../../issues/47).
