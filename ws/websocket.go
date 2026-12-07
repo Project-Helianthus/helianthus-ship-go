@@ -154,6 +154,26 @@ func (w *WebsocketConnection) closeWithError(err error, reason string) {
 
 // readShipPump checks for messages from the websocket connection
 func (w *WebsocketConnection) readShipPump() {
+	// SHIP passes its startup gate alongside the existing reader interface.
+	// Readers that do not coordinate startup can use the interface directly.
+	if startup, ok := w.dataProcessing.(struct {
+		api.WebsocketDataReaderInterface
+		Started, Shutdown <-chan struct{}
+	}); ok {
+		select {
+		case <-startup.Shutdown:
+			return
+		case <-w.closeChannel:
+			return
+		case <-startup.Started:
+		}
+		select {
+		case <-startup.Shutdown:
+			return
+		default:
+		}
+	}
+
 	_ = w.conn.SetReadDeadline(time.Now().Add(pongWait))
 	w.conn.SetPongHandler(func(string) error { _ = w.conn.SetReadDeadline(time.Now().Add(pongWait)); return nil })
 

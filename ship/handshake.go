@@ -9,8 +9,51 @@ import (
 	"github.com/Project-Helianthus/helianthus-ship-go/model"
 )
 
+// A read or timeout owns its event through the entire chain of state
+// transitions. Decisions made from provider callbacks queue behind that event.
+func (c *ShipConnection) beginHandshakeEvent() {
+	c.handshakeEventMux.Lock()
+	defer c.handshakeEventMux.Unlock()
+	for c.handshakeEventActive {
+		c.handshakeEventIdle.Wait()
+	}
+	c.handshakeEventActive = true
+}
+
+func (c *ShipConnection) submitHandshakeDecision(event func()) {
+	c.handshakeEventMux.Lock()
+	if c.handshakeEventActive {
+		c.handshakeEventQueue = append(c.handshakeEventQueue, event)
+		c.handshakeEventMux.Unlock()
+		return
+	}
+	c.handshakeEventActive = true
+	c.handshakeEventMux.Unlock()
+
+	defer c.finishHandshakeEvent()
+	event()
+}
+
+func (c *ShipConnection) finishHandshakeEvent() {
+	c.handshakeEventMux.Lock()
+	for len(c.handshakeEventQueue) > 0 {
+		event := c.handshakeEventQueue[0]
+		c.handshakeEventQueue[0] = nil
+		c.handshakeEventQueue = c.handshakeEventQueue[1:]
+		c.handshakeEventMux.Unlock()
+		event()
+		c.handshakeEventMux.Lock()
+	}
+	c.handshakeEventActive = false
+	c.handshakeEventIdle.Broadcast()
+	c.handshakeEventMux.Unlock()
+}
+
 // handle incoming SHIP messages and coordinate Handshake States
 func (c *ShipConnection) handleShipMessage(timeout bool, message []byte) {
+	if c.shutdownRequested() {
+		return
+	}
 	if len(message) > 2 {
 		var closeMsg model.ConnectionClose
 		err := c.processShipJsonMessage(message, &closeMsg)
@@ -339,15 +382,20 @@ func (c *ShipConnection) setHandshakeTimer(timerType timeoutTimerType, duration 
 	c.handshakeTimerMux.Unlock()
 
 	go func() {
-		defer close(doneChan)
 		defer c.finishHandshakeTimer()
 		timer := time.NewTimer(duration)
 		defer timer.Stop()
 
 		select {
 		case <-stopChan:
+			close(doneChan)
 			return
 		case <-timer.C:
+			// A transition may cancel this generation while it waits for
+			// event ownership. Let cancellation release the timer wait first.
+			close(doneChan)
+			c.beginHandshakeEvent()
+			defer c.finishHandshakeEvent()
 			c.handshakeTimerMux.Lock()
 			if c.handshakeTimerStopChan != stopChan || !c.handshakeTimerRunning {
 				c.handshakeTimerMux.Unlock()
@@ -361,9 +409,8 @@ func (c *ShipConnection) setHandshakeTimer(timerType timeoutTimerType, duration 
 	}()
 }
 
-// stopHandshakeTimer reliably revokes the current timer generation. It does
-// not wait because timeout handlers may transition into states that stop or
-// replace their own timer.
+// stopHandshakeTimer revokes the current timer generation and waits for the
+// timer select to finish. Callback teardown uses stopHandshakeTimerAndWait.
 func (c *ShipConnection) stopHandshakeTimer() {
 	c.handshakeTimerMux.Lock()
 	stopChan := c.handshakeTimerStopChan
