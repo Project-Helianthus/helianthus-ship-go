@@ -948,7 +948,7 @@ func (h *Hub) initateConnectionWithError(remoteService *api.ServiceDetails, entr
 
 	requiredAuthority, eligible := h.outboundReconnectAuthority(remoteService)
 	if !eligible {
-		return false, nil
+		return false, outgoingAttemptDeniedError{}
 	}
 
 	addresses := orderedConnectionAddresses(entry.ScopedAddresses, entry.Addresses)

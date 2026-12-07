@@ -31,6 +31,7 @@ type ZeroconfProvider struct {
 
 	register      func(string, string, string, int, []string, []net.Interface, ...zeroconf.ServerOption) (*zeroconf.Server, error)
 	registerProxy func(string, string, string, int, string, []string, []string, []net.Interface, ...zeroconf.ServerOption) (*zeroconf.Server, error)
+	browse        func(context.Context, string, string, chan<- *zeroconf.ServiceEntry, chan<- *zeroconf.ServiceEntry, ...zeroconf.ClientOption) error
 }
 
 type zeroconfInterfaceScope struct {
@@ -216,9 +217,13 @@ func (z *ZeroconfProvider) chanListenerForInterface(
 	zcEntries := make(chan *zeroconf.ServiceEntry)
 	zcRemoved := make(chan *zeroconf.ServiceEntry)
 	browseDone := make(chan struct{})
+	browse := z.browse
+	if browse == nil {
+		browse = zeroconf.Browse
+	}
 	go func() {
 		defer close(browseDone)
-		_ = zeroconf.Browse(
+		_ = browse(
 			ctx,
 			shipZeroConfServiceType,
 			shipZeroConfDomain,
@@ -228,11 +233,12 @@ func (z *ZeroconfProvider) chanListenerForInterface(
 		)
 	}()
 
+	ctxDone := ctx.Done()
 	for {
 		select {
-		case <-ctx.Done():
-			<-browseDone
-			return
+		case <-ctxDone:
+			// Keep receiving until Browse returns so a pending send can finish.
+			ctxDone = nil
 		case <-browseDone:
 			return
 		case service, ok := <-zcRemoved:
@@ -241,7 +247,7 @@ func (z *ZeroconfProvider) chanListenerForInterface(
 				continue
 			}
 			// Zeroconf has issues with merging mDNS data and sometimes reports incomplete records
-			if service == nil || len(service.Text) == 0 {
+			if ctx.Err() != nil || service == nil || len(service.Text) == 0 {
 				continue
 			}
 
@@ -253,7 +259,7 @@ func (z *ZeroconfProvider) chanListenerForInterface(
 				continue
 			}
 			// Zeroconf has issues with merging mDNS data and sometimes reports incomplete records
-			if service == nil || len(service.Text) == 0 {
+			if ctx.Err() != nil || service == nil || len(service.Text) == 0 {
 				continue
 			}
 
