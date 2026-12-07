@@ -87,6 +87,9 @@ type ShipConnection struct {
 	shipWriteMux sync.Mutex
 
 	dataHandlerInitOnce        sync.Once
+	handshakeStartOnce         sync.Once
+	handshakeStarting          bool
+	handshakeStarted           chan struct{}
 	outgoingAttemptTerminal    sync.Once
 	attemptCancellationMux     sync.Mutex
 	stopAttemptCancellation    func() bool
@@ -96,6 +99,10 @@ type ShipConnection struct {
 	spineBuffer      [][]byte
 	spineBufferBytes int
 
+	handshakeEventMux     sync.Mutex
+	handshakeEventIdle    *sync.Cond
+	handshakeEventActive  bool
+	handshakeEventQueue   []func()
 	mux                   sync.Mutex
 	bufferMux             sync.Mutex
 	spineDispatchMux      sync.Mutex
@@ -202,6 +209,8 @@ func newConnectionHandler(
 		smeError:     nil,
 		shutdownChan: make(chan struct{}),
 	}
+	ship.handshakeEventIdle = sync.NewCond(&ship.handshakeEventMux)
+	ship.handshakeStarted = make(chan struct{})
 	ship.handshakeTimerIdle = sync.NewCond(&ship.handshakeTimerMux)
 
 	if initializeDataHandler {
@@ -227,7 +236,15 @@ func isNilOutgoingAttemptContext(attemptContext context.Context) bool {
 func (c *ShipConnection) initializeDataProcessing() {
 	c.dataHandlerInitOnce.Do(func() {
 		if c.dataWriter != nil {
-			c.dataWriter.InitDataProcessing(c)
+			if !c.initializeDataHandlerOnRun {
+				c.dataWriter.InitDataProcessing(c)
+				return
+			}
+			// The native reader can wait for startup before reading any frames.
+			c.dataWriter.InitDataProcessing(struct {
+				api.WebsocketDataReaderInterface
+				Started, Shutdown <-chan struct{}
+			}{c, c.handshakeStarted, c.shutdownChan})
 		}
 	})
 }
@@ -352,17 +369,31 @@ func (c *ShipConnection) currentPINRequirement() model.PINRequirement {
 
 // start SHIP communication
 func (c *ShipConnection) Run() {
-	if c.initializeDataHandlerOnRun {
-		if !c.pairingEffectAllowed() {
-			return
+	c.handshakeStartOnce.Do(func() {
+		defer close(c.handshakeStarted)
+		c.beginHandshakeEvent()
+		defer c.finishHandshakeEvent()
+
+		if c.initializeDataHandlerOnRun {
+			if !c.pairingEffectAllowed() {
+				return
+			}
+			c.handshakeEventMux.Lock()
+			c.handshakeStarting = true
+			c.handshakeEventMux.Unlock()
+			defer func() {
+				c.handshakeEventMux.Lock()
+				c.handshakeStarting = false
+				c.handshakeEventMux.Unlock()
+			}()
+			c.initializeDataProcessing()
+			if c.hasOutgoingAttempt && c.outgoingAttemptContext.Err() != nil {
+				c.CloseConnection(false, 0, "outgoing attempt canceled")
+				return
+			}
 		}
-		c.initializeDataProcessing()
-		if c.hasOutgoingAttempt && c.outgoingAttemptContext.Err() != nil {
-			c.CloseConnection(false, 0, "outgoing attempt canceled")
-			return
-		}
-	}
-	c.handleShipMessage(false, nil)
+		c.handleShipMessage(false, nil)
+	})
 }
 
 // provides the current ship state and error value if the state is in error
@@ -397,6 +428,13 @@ func (c *ShipConnection) wasPINInputSent() bool {
 
 // invoked when pairing for a pending request is approved
 func (c *ShipConnection) ApprovePendingHandshake() {
+	c.submitHandshakeDecision(c.approvePendingHandshake)
+}
+
+func (c *ShipConnection) approvePendingHandshake() {
+	if c.shutdownRequested() {
+		return
+	}
 	if required, ready := c.requestPairingApproval(); required {
 		if ready {
 			c.approveHandshake()
@@ -427,6 +465,13 @@ func (c *ShipConnection) ApprovePendingHandshake() {
 
 // invoked when pairing for a pending request is denied
 func (c *ShipConnection) AbortPendingHandshake() {
+	c.submitHandshakeDecision(c.abortPendingHandshake)
+}
+
+func (c *ShipConnection) abortPendingHandshake() {
+	if c.shutdownRequested() {
+		return
+	}
 	state := c.getState()
 	if state == model.SmeStateApproved {
 		c.CloseConnection(false, 4452, "pairing approval aborted")
@@ -711,8 +756,31 @@ func (c *ShipConnection) discardPendingSpineDispatches() {
 
 // route the incoming message to either SHIP or SPINE message handlers
 func (c *ShipConnection) HandleIncomingWebsocketMessage(message []byte) {
-	// Check if this is a SHIP SME or SPINE message
-	if !c.hasSpineDatagram(message) {
+	if c.shutdownRequested() || (c.hasOutgoingAttempt && c.outgoingAttemptContext.Err() != nil) {
+		return
+	}
+	c.handshakeEventMux.Lock()
+	if c.handshakeStarting {
+		// A custom writer may deliver inline from initialization or the
+		// first write. Defer dispatch so that callback can return.
+		message = bytes.Clone(message)
+		c.handshakeEventQueue = append(c.handshakeEventQueue, func() {
+			c.dispatchWebsocketMessage(message, c.hasSpineDatagram(message))
+		})
+		c.handshakeEventMux.Unlock()
+		return
+	}
+	c.handshakeEventMux.Unlock()
+	spine := c.hasSpineDatagram(message)
+	if !spine {
+		c.beginHandshakeEvent()
+		defer c.finishHandshakeEvent()
+	}
+	c.dispatchWebsocketMessage(message, spine)
+}
+
+func (c *ShipConnection) dispatchWebsocketMessage(message []byte, spine bool) {
+	if !spine {
 		c.handleShipMessage(false, message)
 		return
 	}
@@ -814,6 +882,10 @@ func (c *ShipConnection) hasSpineDatagram(message []byte) bool {
 
 // the websocket data connection was closed from remote
 func (c *ShipConnection) ReportConnectionError(err error) {
+	c.submitHandshakeDecision(func() { c.reportConnectionError(err) })
+}
+
+func (c *ShipConnection) reportConnectionError(err error) {
 	if !c.pairingEffectAllowed() {
 		return
 	}

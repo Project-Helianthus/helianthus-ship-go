@@ -50,6 +50,10 @@ Includes:
 
 ## Implementation notes
 
+- The fork serializes SHIP handshake startup, incoming handshake frames, timeouts,
+  and pending trust decisions. The WebSocket read pump waits for the initial
+  state transition or connection shutdown. See [issue #47](../../issues/47).
+
 - Double connection handling is not implemented according to SHIP 12.2.2. Instead the connection initiated by the higher SKI will be kept. Much simpler and always works
 - PIN Verification is _NOT_ supported other than SHIP 13.4.4.3.5.1 _"none"_ PIN state is supported!
 - Access Methods SHIP 13.4.6 only supports the most basic scenario and only works after PIN verification state is completed.
